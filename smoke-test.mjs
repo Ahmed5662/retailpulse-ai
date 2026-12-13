@@ -1,0 +1,26 @@
+// Synthetic fixtures only; no Favorita data. Run: node smoke-test.mjs
+import assert from 'node:assert/strict';
+import {allocate,fundingCutoff} from './engine.mjs';
+import {parseCSV} from './app.mjs';
+const names=['A','B','C','D','E','F','G','H'];
+const history={categories:Object.fromEntries(names.map(n=>[n,{weekday:Object.fromEntries(Array.from({length:7},(_,i)=>[i,{n:200,p75:100,p90:150,by_promo:{}}]))}]))};
+const header='category,stock,order_qty,order_cost,currency,planned_promo,constraint,notes,rehearsal_fx,rehearsal_stock,budget_eur,as_of';
+const csv=[header,...names.map((n,i)=>[n,0,100,100,i%2?'EUR':'USD','unknown','none','','','',500,'2026-12-13'].join(','))].join('\r\n');
+const rows=parseCSV(csv);
+assert.equal(rows.length,8);assert.equal(rows[0].rehearsal_fx,null);
+const settings={rate:1,budget:500,weekday:0,horizon:'p75'};
+const r=allocate(history,rows,settings);
+assert.equal(r.combinations,256);assert.equal(r.optimised.categories.length,5);assert.equal(r.optimised.cost,50000);
+assert.equal(r.optimised.score,5000000);
+assert.deepEqual(allocate(history,[...rows].reverse(),settings).optimised,r.optimised);
+assert.equal(allocate(history,rows,{...settings,budget:0}).optimised.cost,0);
+const cheaper=allocate(history,rows,{...settings,rate:2});
+assert.equal(cheaper.optimised.categories.length,7);
+assert.equal(cheaper.rows.find(r=>r.category==='B').cost,10000);
+assert.equal(cheaper.rows.find(r=>r.category==='A').cost,5000);
+assert.equal(allocate(history,rows.map(r=>({...r,constraint:'hold'})),settings).optimised.cost,0);
+assert.equal(allocate(history,rows.map(r=>({...r,rehearsal_stock:100})),settings).optimised.cost,0);
+assert.throws(()=>allocate(history,rows,{...settings,rate:0}));
+assert.throws(()=>parseCSV(header+'\nA,0'));
+assert.equal(fundingCutoff(rows,['A','B'],200),1);
+console.log('PASS: CSV, combinations, budget, score, row order, EUR/USD, constraints, overrides, validation and affordability cutoff');
