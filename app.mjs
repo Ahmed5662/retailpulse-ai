@@ -17,15 +17,19 @@ export function parseCSV(text){
 }
 async function load(url,type='json'){const r=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error('Source unavailable: '+url+' ('+r.status+')');return type==='text'?r.text():r.json();}
 async function run(){
- el('run').disabled=true;el('status').textContent='Refreshing live sources…';el('summary').replaceChildren();el('rows').replaceChildren();el('evidence').textContent='';el('explanation').textContent='';
+ document.dispatchEvent(new Event('retailpulse:reset'));el('run').disabled=true;el('status').textContent='Refreshing live sources…';el('summary').replaceChildren();el('rows').replaceChildren();el('evidence').textContent='';el('explanation').textContent='';
  try{
  const question=el('question').value.trim();if(!question||question.length>500)throw Error('Enter a question of 1–500 characters.');
- const [history,csv,fx]=await Promise.all([load('./history.json'),load(CSV,'text'),load(FX)]);
+ const [history,csv,fx]=await Promise.all([(el('historyFile').files[0] ? el('historyFile').files[0].text().then(JSON.parse) : load('./history.json')),load(CSV,'text'),load(FX)]);
  const rows=parseCSV(csv),budget=rows[0]?.budget_eur;
+ if(!Number.isInteger(history.prepared_rows)||history.prepared_rows<100000||!history.categories)throw Error('Historical summary missing required evidence');
+ if(rows.some(r=>r.as_of!==rows[0].as_of||!/^\d{4}-\d{2}-\d{2}$/.test(r.as_of)))throw Error('Operational dates inconsistent or invalid');
  if(rows.some(r=>r.budget_eur!==budget))throw Error('Shared budget values disagree.');
  if(fx.base!=='EUR'||fx.quote!=='USD'||!Number.isFinite(fx.rate)||fx.rate<=0||!/^\d{4}-\d{2}-\d{2}$/.test(fx.date))throw Error('Invalid live FX response.');
  const parts=new Intl.DateTimeFormat('en-IE',{timeZone:'Europe/Dublin',weekday:'short'}).format(new Date());const weekday=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].indexOf(parts);
- const answer=allocate(history,rows,{rate:fx.rate,budget,weekday,horizon:el('horizon').value});
+ const settings={rate:fx.rate,budget,weekday,horizon:el('horizon').value};
+ const age=(Date.now()-Date.parse(fx.date+'T00:00:00Z'))/86400000;if(age>5||age< -1)throw Error('FX rate unexpectedly stale or future dated');
+ const answer=allocate(history,rows,settings);
  const rehearsal=rows.some(r=>r.rehearsal_fx!==null||r.rehearsal_stock!==null);
  const scope=/procurement|budget|allocation|fund|categor|stock|supplier|exchange|currency|promotion|histor|sales|demand|optimis|optimiz|beverage|grocery|cleaning|dairy|bakery|personal care|frozen|eggs|what if|weekend|threshold|shortage/i.test(question);
  el('status').textContent='ECB rate '+fx.rate+' USD/EUR · published '+fx.date+' · '+(rehearsal?'REHEARSAL — overrides active':'Normal mode')+' · operational date '+rows[0].as_of;
@@ -33,10 +37,11 @@ async function run(){
  const cutoff=fundingCutoff(rows,answer.optimised.categories,budget);
  el('summary').textContent='Recommended: '+(answer.optimised.categories.join(', ')||'No purchases')+' | Spending '+money(answer.optimised.cost)+' | Baseline '+money(answer.baseline.cost)+' | Difference '+money(answer.optimised.cost-answer.baseline.cost)+' | Unspent '+money(answer.unused_cents);
  for(const r of answer.rows){const tr=document.createElement('tr');for(const v of [r.category,r.stock_used,r.target.toFixed(2),r.currency+' '+r.order_cost,money(r.cost),r.decision]){const td=document.createElement('td');td.textContent=v;tr.append(td);}el('rows').append(tr);}
- const evidence={rate:fx.rate,rate_date:fx.date,operational_date:rows[0].as_of,rehearsal,allocation:answer.optimised,baseline:answer.baseline,rows:answer.rows.map(({category,target,target_source,target_n,stock_used,fx_used,cost,decision,score})=>({category,target,target_source,target_n,stock_used,fx_used,cost,decision,score})),budget_cents:answer.budget_cents,combinations:answer.combinations,funding_cutoff:cutoff,cutoff_meaning:'Minimum rate for current selected basket to remain affordable, not necessarily the next optimal switch.',score_unit:'millionths of relative shortage reduction; costs in euro cents',historical_insights:history.insights??null};
+ const evidence={rate:fx.rate,rate_date:fx.date,operational_date:rows[0].as_of,rehearsal,allocation:answer.optimised,baseline:answer.baseline,rows:answer.rows.map(({category,target,target_source,target_n,stock_used,fx_used,cost,decision,score})=>({category,target,target_source,target_n,stock_used,fx_used,cost,decision,score})),budget_cents:answer.budget_cents,combinations:answer.combinations,funding_cutoff:cutoff,cutoff_meaning:'Minimum rate for current selected basket to remain affordable, not necessarily the next optimal switch.',score_unit:'millionths of relative shortage reduction; costs in euro cents',historical_insights:{raw_rows:history.raw_rows,prepared_rows:history.prepared_rows,date_min:history.date_min,date_max:history.date_max,categories:Object.fromEntries(Object.entries(history.categories).map(([k,v])=>[k,{n:v.n,p75:v.p75,p90:v.p90,promo_pct:v.promo_pct,matched_pct:v.matched_pct,matched_strata:v.matched_strata,weekend_pct:v.weekend_pct,late_exceed_pct:v.late_exceed_pct}]))}};
  el('evidence').textContent=JSON.stringify(evidence,null,2);
+ document.dispatchEvent(new CustomEvent('retailpulse:result',{detail:{history,rows,settings,answer}}));
  el('explanation').textContent='Requesting AI explanation…';
- try{const response=await fetch(AI,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question,evidence}),signal:AbortSignal.timeout(30000)});if(!response.ok)throw Error('AI HTTP '+response.status);const data=await response.json();if(typeof data.answer!=='string')throw Error('Invalid explanation');el('explanation').textContent=data.answer+'\nModel: '+data.model+'\nHuman approval required.';}catch(e){el('explanation').textContent='AI unavailable: '+e.message+'. The deterministic allocation above remains available.';}
+ try{const response=await fetch(AI,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question,evidence}),signal:AbortSignal.timeout(30000)});if(!response.ok)throw Error('AI HTTP '+response.status);const data=await response.json();if(typeof data.answer!=='string')throw Error('Invalid explanation');el('explanation').textContent=data.answer+'\nModel: '+data.model+'\nToken usage: '+JSON.stringify(data.usage??{})+'\nHuman approval required.';}catch(e){el('explanation').textContent='AI unavailable: '+e.message+'. The deterministic allocation above remains available.';}
  }catch(e){el('status').textContent='Stopped: '+e.message+'. No recommendation until sources are valid.';}finally{el('run').disabled=false;}
 }
 if(typeof document!=='undefined')el('run').addEventListener('click',run);
