@@ -1,0 +1,42 @@
+import {allocate,fundingCutoff} from './engine.mjs';
+const CSV='https://docs.google.com/spreadsheets/d/e/2PACX-1vROA_uYh4B8-lYgAPjhw4v_pZEYoLKH7J8VAvvA-3qMvADcOyjz5rRYYQu_UiuGyZhoIbRpwsdyk1b6/pub?gid=0&single=true&output=csv';
+const FX='https://api.frankfurter.dev/v2/providers/ecb/rate/eur/usd';
+const AI='https://retailpulse-ai.ahmedilyas18187.workers.dev/';
+const el=id=>document.getElementById(id);
+const money=c=>new Intl.NumberFormat('en-IE',{style:'currency',currency:'EUR'}).format(c/100);
+export function parseCSV(text){
+ let rows=[],row=[],cell='',quoted=false;
+ text=text.replace(/^\uFEFF/,'');
+ for(let i=0;i<text.length;i++){let c=text[i];if(c==='"'){if(quoted&&text[i+1]==='"'){cell+='"';i++;}else quoted=!quoted;}else if(!quoted&&c===','){row.push(cell);cell='';}else if(!quoted&&(c==='\n'||c==='\r')){if(c==='\r'&&text[i+1]==='\n')i++;row.push(cell);if(row.some(x=>x!==''))rows.push(row);row=[];cell='';}else cell+=c;}
+ if(quoted)throw Error('Unclosed CSV quotation');
+ row.push(cell);if(row.some(x=>x!==''))rows.push(row);
+ const headers=rows.shift();if(!headers||new Set(headers).size!==headers.length)throw Error('Invalid CSV headers');
+ const required=['category','stock','order_qty','order_cost','currency','planned_promo','constraint','notes','rehearsal_fx','rehearsal_stock','budget_eur','as_of'];
+ if(required.some(k=>!headers.includes(k)))throw Error('Missing operational columns');
+ return rows.map(a=>{if(a.length!==headers.length)throw Error('Malformed operational row');const r=Object.fromEntries(headers.map((h,i)=>[h,a[i].trim()]));for(const k of ['stock','order_qty','order_cost','budget_eur','rehearsal_fx','rehearsal_stock']){if(r[k]===''){if(k.startsWith('rehearsal'))r[k]=null;else throw Error('Missing '+k);}else{r[k]=Number(r[k]);if(!Number.isFinite(r[k]))throw Error('Invalid '+k);}}r.constraint=r.constraint.toLowerCase();return r;});
+}
+async function load(url,type='json'){const r=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error('Source unavailable: '+url+' ('+r.status+')');return type==='text'?r.text():r.json();}
+async function run(){
+ el('run').disabled=true;el('status').textContent='Refreshing live sources…';el('summary').replaceChildren();el('rows').replaceChildren();el('evidence').textContent='';el('explanation').textContent='';
+ try{
+ const question=el('question').value.trim();if(!question||question.length>500)throw Error('Enter a question of 1–500 characters.');
+ const [history,csv,fx]=await Promise.all([load('./history.json'),load(CSV,'text'),load(FX)]);
+ const rows=parseCSV(csv),budget=rows[0]?.budget_eur;
+ if(rows.some(r=>r.budget_eur!==budget))throw Error('Shared budget values disagree.');
+ if(fx.base!=='EUR'||fx.quote!=='USD'||!Number.isFinite(fx.rate)||fx.rate<=0||!/^\d{4}-\d{2}-\d{2}$/.test(fx.date))throw Error('Invalid live FX response.');
+ const parts=new Intl.DateTimeFormat('en-IE',{timeZone:'Europe/Dublin',weekday:'short'}).format(new Date());const weekday=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].indexOf(parts);
+ const answer=allocate(history,rows,{rate:fx.rate,budget,weekday,horizon:el('horizon').value});
+ const rehearsal=rows.some(r=>r.rehearsal_fx!==null||r.rehearsal_stock!==null);
+ const scope=/procurement|budget|allocation|fund|categor|stock|supplier|exchange|currency|promotion|histor|sales|demand|optimis|optimiz|beverage|grocery|cleaning|dairy|bakery|personal care|frozen|eggs|what if|weekend|threshold|shortage/i.test(question);
+ el('status').textContent='ECB rate '+fx.rate+' USD/EUR · published '+fx.date+' · '+(rehearsal?'REHEARSAL — overrides active':'Normal mode')+' · operational date '+rows[0].as_of;
+ if(!scope){el('explanation').textContent='Outside scope. Ask about FMCG procurement allocation or the supplied historical evidence.';return;}
+ const cutoff=fundingCutoff(rows,answer.optimised.categories,budget);
+ el('summary').textContent='Recommended: '+(answer.optimised.categories.join(', ')||'No purchases')+' | Spending '+money(answer.optimised.cost)+' | Baseline '+money(answer.baseline.cost)+' | Difference '+money(answer.optimised.cost-answer.baseline.cost)+' | Unspent '+money(answer.unused_cents);
+ for(const r of answer.rows){const tr=document.createElement('tr');for(const v of [r.category,r.stock_used,r.target.toFixed(2),r.currency+' '+r.order_cost,money(r.cost),r.decision]){const td=document.createElement('td');td.textContent=v;tr.append(td);}el('rows').append(tr);}
+ const evidence={rate:fx.rate,rate_date:fx.date,operational_date:rows[0].as_of,rehearsal,allocation:answer.optimised,baseline:answer.baseline,rows:answer.rows.map(({category,target,target_source,target_n,stock_used,fx_used,cost,decision,score})=>({category,target,target_source,target_n,stock_used,fx_used,cost,decision,score})),budget_cents:answer.budget_cents,combinations:answer.combinations,funding_cutoff:cutoff,cutoff_meaning:'Minimum rate for current selected basket to remain affordable, not necessarily the next optimal switch.',score_unit:'millionths of relative shortage reduction; costs in euro cents',historical_insights:history.insights??null};
+ el('evidence').textContent=JSON.stringify(evidence,null,2);
+ el('explanation').textContent='Requesting AI explanation…';
+ try{const response=await fetch(AI,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question,evidence}),signal:AbortSignal.timeout(30000)});if(!response.ok)throw Error('AI HTTP '+response.status);const data=await response.json();if(typeof data.answer!=='string')throw Error('Invalid explanation');el('explanation').textContent=data.answer+'\nModel: '+data.model+'\nHuman approval required.';}catch(e){el('explanation').textContent='AI unavailable: '+e.message+'. The deterministic allocation above remains available.';}
+ }catch(e){el('status').textContent='Stopped: '+e.message+'. No recommendation until sources are valid.';}finally{el('run').disabled=false;}
+}
+if(typeof document!=='undefined')el('run').addEventListener('click',run);
