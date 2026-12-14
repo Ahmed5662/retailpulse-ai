@@ -21,7 +21,7 @@ async function run(){
  if(el('run').disabled)return;el('run').disabled=true;el('status').textContent='Refreshing live sources… previous results are not current until refresh completes.';el('explanation').textContent='Refreshing live sources and calculating…';document.querySelectorAll('.prompt').forEach(b=>b.setAttribute('aria-disabled','true'));
  try{
  const question=el('question').value.trim();if(!question||question.length>500)throw Error('Enter a question of 1–500 characters.');
- const [history,csv,fx]=await Promise.all([(el('historyFile').files[0] ? el('historyFile').files[0].text().then(JSON.parse) : load('./history.json')),load(CSV,'text'),load(FX)]);
+ const [history,csv,fx]=await Promise.all([(el('historyFile').files[0] ? el('historyFile').files[0].text().then(JSON.parse) : load('./history.json').catch(()=>{throw Error('Historical summary is not publicly deployed. Select the approved private aggregate JSON file to run the academic prototype')})),load(CSV,'text'),load(FX)]);
  const rows=parseCSV(csv),budget=rows[0]?.budget_eur;
  if(!Number.isInteger(history.prepared_rows)||history.prepared_rows<100000||!history.categories)throw Error('Historical summary missing required evidence');
  if(rows.some(r=>r.as_of!==rows[0].as_of||!/^\d{4}-\d{2}-\d{2}$/.test(r.as_of)))throw Error('Operational dates inconsistent or invalid');
@@ -62,7 +62,21 @@ async function run(){
  facts+=' Human approval required; modelled shortage reduction is not profit.';
  }
  el('explanation').textContent=facts+'\n\nRequesting optional AI commentary…';
- try{const response=await fetch(AI,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:'Give one short qualitative management consideration about the verified result. No numbers, formulas, category names, recommendations or markdown. Do not recalculate. User topic: '+question.slice(0,200),evidence:{verified_facts:facts}}),signal:AbortSignal.timeout(30000)});if(!response.ok)throw Error('AI HTTP '+response.status);const data=await response.json();const commentary=typeof data.answer==='string'?data.answer.trim():'';if(!commentary)throw Error('Empty AI response');el('explanation').textContent=facts+'\n\nAI commentary (not verified; do not use to override calculations):\n'+commentary.replace(/\*\*/g,'')+'\n\nModel: '+data.model+' · Input tokens: '+(data.usage?.prompt_tokens??'N/A')+' · Output tokens: '+(data.usage?.completion_tokens??'N/A')+'\nHuman approval required.';}catch(e){el('explanation').textContent=facts+'\n\nAI commentary unavailable: '+e.message+'. Verified calculation remains available. Human approval required.';}
+ try{
+ let data,commentary='',attempts=0,totalInput=0,totalOutput=0;
+ for(let attempt=0;attempt<2;attempt++){
+ attempts++;
+ try{
+ const response=await fetch(AI,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:'Write ONE concise plain-text sentence of management caution based only on the supplied verified facts. Do not recalculate, add numbers, propose orders or infer causality. Topic: '+question.slice(0,200),evidence:{verified_facts:facts}}),signal:AbortSignal.timeout(20000)});
+ if(!response.ok){const err=Error('AI HTTP '+response.status);err.retryable=response.status>=500;throw err;}
+ data=await response.json();totalInput+=Number(data.usage?.prompt_tokens)||0;totalOutput+=Number(data.usage?.completion_tokens)||0;
+ commentary=typeof data.answer==='string'?data.answer.trim():'';
+ if(!commentary){const err=Error('Empty AI response');err.retryable=true;throw err;}
+ break;
+ }catch(e){if(attempt===1||!e.retryable)throw e;await new Promise(r=>setTimeout(r,300));}
+ }
+ el('explanation').textContent=facts+'\n\nAI commentary (not verified; do not use to override calculations):\n'+commentary.replace(/\*\*/g,'')+'\n\nModel: '+data.model+' · Attempts: '+attempts+' · Reported input tokens: '+totalInput+' · Reported output tokens: '+totalOutput+'\nHuman approval required.';
+ }catch(e){el('explanation').textContent=facts+'\n\nAI commentary unavailable: '+e.message+'. Verified calculation remains available. Human approval required.';}
  }catch(e){el('status').textContent='Stopped: '+e.message+'. Previous results, if shown, are stale; do not approve them.';el('explanation').textContent='Refresh failed. No new recommendation.';lastRenderKey=null;document.dispatchEvent(new Event('retailpulse:reset'));el('summary').textContent='No valid current recommendation.';el('rows').replaceChildren();el('evidence').textContent='';}finally{el('run').disabled=false;document.querySelectorAll('.prompt').forEach(b=>b.removeAttribute('aria-disabled'));}
 }
 if(typeof document!=='undefined')el('run').addEventListener('click',run);
