@@ -15,10 +15,19 @@ export function parseCSV(text){
  if(required.some(k=>!headers.includes(k)))throw Error('Missing operational columns');
  return rows.map(a=>{if(a.length!==headers.length)throw Error('Malformed operational row');const r=Object.fromEntries(headers.map((h,i)=>[h,a[i].trim()]));for(const k of ['stock','order_qty','order_cost','budget_eur','rehearsal_fx','rehearsal_stock']){if(r[k]===''){if(k.startsWith('rehearsal'))r[k]=null;else throw Error('Missing '+k);}else{r[k]=Number(r[k]);if(!Number.isFinite(r[k]))throw Error('Invalid '+k);}}r.constraint=r.constraint.toLowerCase();return r;});
 }
-async function load(url,type='json'){const r=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error('Source unavailable: '+url+' ('+r.status+')');return type==='text'?r.text():r.json();}
+async function load(url,type='json'){
+ const name=url===CSV?'Operational Google Sheet':url===FX?'ECB exchange rate via Frankfurter':'Historical summary';
+ const attempts=url===CSV||url===FX?2:1;
+ for(let i=0;i<attempts;i++){
+ const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),25000);
+ try{const r=await fetch(url,{cache:'no-store',signal:controller.signal});if(!r.ok){const e=Error('HTTP '+r.status);e.permanent=r.status<500&&r.status!==429;throw e;}return await (type==='text'?r.text():r.json());}
+ catch(e){if(i===attempts-1||e.permanent)throw Error(name+': '+(controller.signal.aborted?'connection timed out':e.message));}
+ finally{clearTimeout(timer);}
+ }
+}
 let lastRenderKey=null;
 async function run(){
- if(el('run').disabled)return;el('run').disabled=true;el('status').textContent='Refreshing live sources… previous results are not current until refresh completes.';el('explanation').textContent='Refreshing live sources and calculating…';document.querySelectorAll('.prompt').forEach(b=>b.setAttribute('aria-disabled','true'));
+ if(el('run').disabled)return;el('run').disabled=true;el('status').textContent='Retrieving Google Sheet and ECB exchange rate in parallel… previous results are not current until refresh completes.';el('explanation').textContent='Refreshing live sources and calculating…';document.querySelectorAll('.prompt').forEach(b=>b.setAttribute('aria-disabled','true'));
  try{
  const question=el('question').value.trim();if(!question||question.length>500)throw Error('Enter a question of 1–500 characters.');
  const [history,csv,fx]=await Promise.all([(el('historyFile').files[0] ? el('historyFile').files[0].text().then(JSON.parse) : load('./history.json').catch(()=>{throw Error('Historical summary is not publicly deployed. Select the approved private aggregate JSON file to run the academic prototype')})),load(CSV,'text'),load(FX)]);
@@ -77,6 +86,6 @@ async function run(){
  }
  el('explanation').textContent=facts+'\n\nAI commentary (not verified; do not use to override calculations):\n'+commentary.replace(/\*\*/g,'')+'\n\nModel: '+data.model+' · Attempts: '+attempts+' · Reported input tokens: '+totalInput+' · Reported output tokens: '+totalOutput+'\nHuman approval required.';
  }catch(e){el('explanation').textContent=facts+'\n\nAI commentary unavailable: '+e.message+'. Verified calculation remains available. Human approval required.';}
- }catch(e){el('status').textContent='Stopped: '+e.message+'. Previous results, if shown, are stale; do not approve them.';el('explanation').textContent='Refresh failed. No new recommendation.';lastRenderKey=null;document.dispatchEvent(new Event('retailpulse:reset'));el('summary').textContent='No valid current recommendation.';el('rows').replaceChildren();el('evidence').textContent='';}finally{el('run').disabled=false;document.querySelectorAll('.prompt').forEach(b=>b.removeAttribute('aria-disabled'));}
+ }catch(e){if(el('retrievalTime'))el('retrievalTime').textContent='Source refresh unsuccessful; no current recommendation.';el('status').textContent='Stopped: '+e.message+'. Previous results, if shown, are stale; do not approve them.';el('explanation').textContent='Refresh failed. No new recommendation.';lastRenderKey=null;document.dispatchEvent(new Event('retailpulse:reset'));el('summary').textContent='No valid current recommendation.';el('rows').replaceChildren();el('evidence').textContent='';}finally{el('run').disabled=false;document.querySelectorAll('.prompt').forEach(b=>b.removeAttribute('aria-disabled'));}
 }
 if(typeof document!=='undefined')el('run').addEventListener('click',run);
